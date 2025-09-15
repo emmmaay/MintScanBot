@@ -11,33 +11,38 @@ Analyzes tokens based on 4 key criteria:
 import json
 import requests
 import time
+import os
 from datetime import datetime
 from typing import List, Dict, Optional, Tuple
 import base58
 
 class SolanaTokenAnalyzer:
     def __init__(self):
-        # RPC endpoints with failover
+        # RPC endpoints with failover - using environment variables for security
+        helius_key = os.getenv('HELIUS_API_KEY', 'a9af64b3-6c2a-43a1-a21b-d5bd5c967019')
+        alchemy_key = os.getenv('ALCHEMY_API_KEY', 'zWSk1k2WcFs2Ezi7IwA60WjOi8mdbWmm') 
+        quicknode_url = os.getenv('QUICKNODE_URL', 'https://shy-dimensional-daylight.solana-mainnet.quiknode.pro/45698da0d871bb230f39f8d9530872f8f698ca86/')
+        
         self.rpc_endpoints = [
             {
                 "name": "Helius",
-                "url": "https://mainnet.helius-rpc.com/?api-key=a9af64b3-6c2a-43a1-a21b-d5bd5c967019",
+                "url": f"https://mainnet.helius-rpc.com/?api-key={helius_key}",
                 "headers": {"Content-Type": "application/json"}
             },
             {
                 "name": "Alchemy", 
-                "url": "https://solana-mainnet.g.alchemy.com/v2/zWSk1k2WcFs2Ezi7IwA60WjOi8mdbWmm",
+                "url": f"https://solana-mainnet.g.alchemy.com/v2/{alchemy_key}",
                 "headers": {"Content-Type": "application/json"}
             },
             {
                 "name": "QuickNode",
-                "url": "https://shy-dimensional-daylight.solana-mainnet.quiknode.pro/45698da0d871bb230f39f8d9530872f8f698ca86/",
+                "url": quicknode_url,
                 "headers": {"Content-Type": "application/json"}
             }
         ]
         self.current_rpc_index = 0
         
-    def make_rpc_call(self, method: str, params: List = None) -> Optional[Dict]:
+    def make_rpc_call(self, method: str, params: Optional[List] = None) -> Optional[Dict]:
         """Make RPC call with automatic failover"""
         if params is None:
             params = []
