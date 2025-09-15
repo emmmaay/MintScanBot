@@ -232,11 +232,19 @@ class SolanaTokenAnalyzer:
 
     def analyze_buyer_uniqueness(self, mint_address: str) -> Dict:
         """
-        Analyze buyer uniqueness using token transfer detection
-        ✅ At least 5-10 unique buyers
-        ❌ Reject if just 1-2 wallets repeating
+        Analyze buyer uniqueness with detailed buyer tracking and dominance detection
+        ✅ 5-10 buyers with balanced amounts
+        ❌ 1-2 buyers dominate >70% of buys
         """
         print("\n👥 ANALYZING BUYER UNIQUENESS...")
+        
+        # First get mint info for decimals to format amounts properly
+        mint_info = self.make_rpc_call("getAccountInfo", [mint_address, {"encoding": "jsonParsed"}])
+        decimals = 9  # Default
+        if mint_info and mint_info.get('value'):
+            parsed_data = mint_info['value'].get('data', {}).get('parsed', {})
+            if parsed_data:
+                decimals = parsed_data.get('info', {}).get('decimals', 9)
         
         # Get recent signatures for the mint address
         result = self.make_rpc_call("getSignaturesForAddress", [mint_address, {"limit": 50}])
@@ -246,12 +254,13 @@ class SolanaTokenAnalyzer:
         signatures = result[:30]
         print(f"Analyzing {len(signatures)} recent transactions for token transfers...")
         
-        unique_buyers = set()
-        swap_transactions = []
-        transaction_details = []
+        # Data structures for tracking buyers and buys
+        buyers = {}  # buyer_address -> {count, total_amount, first_seen_ts, last_seen_ts, txs}
+        buys = []    # List of all buy events: {sig, timestamp, buyer, amount, amount_ui}
         
         for i, sig_info in enumerate(signatures[:20]):  # Analyze first 20 for performance
             signature = sig_info['signature']
+            block_time = sig_info.get('blockTime', 0)
             
             # Get transaction details
             tx_result = self.make_rpc_call("getTransaction", [
@@ -261,21 +270,17 @@ class SolanaTokenAnalyzer:
             
             if not tx_result:
                 continue
-                
-            transaction = tx_result.get('transaction', {})
-            message = transaction.get('message', {})
-            instructions = message.get('instructions', [])
-            account_keys = message.get('accountKeys', [])
             
+            # Prefer tx blockTime over signature blockTime
+            tx_block_time = tx_result.get('blockTime', block_time)
+            timestamp_str = datetime.fromtimestamp(tx_block_time).strftime('%H:%M:%S UTC') if tx_block_time > 0 else 'Unknown'
+                
             # Check for actual token transfers using postTokenBalances
             meta = tx_result.get('meta', {})
             post_token_balances = meta.get('postTokenBalances', [])
             pre_token_balances = meta.get('preTokenBalances', [])
             
-            # Look for changes in token balances for our mint
-            has_token_activity = False
-            mint_transfers = []
-            
+            # Look for ALL token balance changes for our mint (remove break to capture all recipients)
             for post_balance in post_token_balances:
                 if post_balance.get('mint') == mint_address:
                     # Find corresponding pre-balance
@@ -291,50 +296,121 @@ class SolanaTokenAnalyzer:
                     post_amount = int(post_balance.get('uiTokenAmount', {}).get('amount', 0))
                     balance_change = post_amount - pre_amount
                     
-                    if balance_change != 0:  # Token balance changed
-                        has_token_activity = True
+                    if balance_change > 0:  # This is a buyer (received tokens)
                         owner = post_balance.get('owner')
-                        if owner and balance_change > 0:  # This is a buyer (received tokens)
-                            mint_transfers.append({
+                        if owner:
+                            amount_ui = balance_change / (10 ** decimals)
+                            
+                            # Track this buy event
+                            buy_event = {
+                                'signature': signature,
+                                'timestamp': timestamp_str,
                                 'buyer': owner,
-                                'amount_received': balance_change,
-                                'account_index': account_index
+                                'amount': balance_change,
+                                'amount_ui': amount_ui
+                            }
+                            buys.append(buy_event)
+                            
+                            # Update buyer aggregation
+                            if owner not in buyers:
+                                buyers[owner] = {
+                                    'count': 0,
+                                    'total_amount': 0,
+                                    'first_seen_ts': tx_block_time,
+                                    'last_seen_ts': tx_block_time,
+                                    'txs': []
+                                }
+                            
+                            buyers[owner]['count'] += 1
+                            buyers[owner]['total_amount'] += balance_change
+                            buyers[owner]['last_seen_ts'] = max(buyers[owner]['last_seen_ts'], tx_block_time)
+                            buyers[owner]['first_seen_ts'] = min(buyers[owner]['first_seen_ts'], tx_block_time)
+                            buyers[owner]['txs'].append({
+                                'sig': signature[:8] + "..." + signature[-8:],
+                                'timestamp': timestamp_str,
+                                'amount': balance_change,
+                                'amount_ui': amount_ui
                             })
-                            break
+        
+        # Calculate statistics
+        total_buys = len(buys)
+        unique_buyers = len(buyers)
+        total_amount = sum(buyer_data['total_amount'] for buyer_data in buyers.values())
+        
+        if total_buys == 0:
+            return {"status": "❌", "reason": "No token purchases found", "details": []}
+        
+        # Sort buyers by count (frequency) and by amount
+        buyers_by_count = sorted(buyers.items(), key=lambda x: x[1]['count'], reverse=True)
+        buyers_by_amount = sorted(buyers.items(), key=lambda x: x[1]['total_amount'], reverse=True)
+        
+        # Calculate dominance shares
+        top1_count_share = buyers_by_count[0][1]['count'] / total_buys if buyers_by_count else 0
+        top2_count_share = (buyers_by_count[0][1]['count'] + buyers_by_count[1][1]['count']) / total_buys if len(buyers_by_count) >= 2 else top1_count_share
+        
+        top1_amount_share = buyers_by_amount[0][1]['total_amount'] / total_amount if buyers_by_amount else 0
+        top2_amount_share = (buyers_by_amount[0][1]['total_amount'] + buyers_by_amount[1][1]['total_amount']) / total_amount if len(buyers_by_amount) >= 2 else top1_amount_share
+        
+        print(f"Found {total_buys} token purchases from {unique_buyers} unique buyers")
+        
+        # Prepare detailed output
+        buyers_summary = []
+        for i, (buyer_addr, buyer_data) in enumerate(buyers_by_count[:10]):  # Top 10 buyers
+            count_pct = (buyer_data['count'] / total_buys) * 100
+            amount_pct = (buyer_data['total_amount'] / total_amount) * 100 if total_amount > 0 else 0
+            amount_ui = buyer_data['total_amount'] / (10 ** decimals)
             
-            if has_token_activity and mint_transfers:
-                # Use actual token recipients as buyers
-                for transfer in mint_transfers:
-                    buyer = transfer['buyer']
-                    unique_buyers.add(buyer)
-                    swap_transactions.append(signature)
-                    break  # Count transaction once
-                
-                if mint_transfers:
-                    buyer = mint_transfers[0]['buyer']
-                    transaction_details.append({
-                        "tx_number": len(transaction_details) + 1,
-                        "signature": signature[:8] + "..." + signature[-8:],
-                        "buyer": buyer[:8] + "..." + buyer[-8:],
-                        "timestamp": datetime.fromtimestamp(sig_info.get('blockTime', 0)).strftime('%H:%M:%S') if sig_info.get('blockTime') else 'Unknown',
-                        "type": "Token Transfer",
-                        "amount": mint_transfers[0]['amount_received']
-                    })
+            buyers_summary.append({
+                'rank': i + 1,
+                'buyer': buyer_addr[:8] + "..." + buyer_addr[-8:],
+                'count': buyer_data['count'],
+                'count_pct': count_pct,
+                'total_amount_ui': amount_ui,
+                'amount_pct': amount_pct
+            })
         
-        unique_count = len(unique_buyers)
-        total_token_txs = len(swap_transactions)
+        recent_buys = []
+        for buy in sorted(buys, key=lambda x: x.get('timestamp', ''), reverse=True)[:15]:  # Most recent 15 buys
+            recent_buys.append({
+                'timestamp': buy['timestamp'],
+                'buyer': buy['buyer'][:8] + "..." + buy['buyer'][-8:],
+                'amount_ui': buy['amount_ui'],
+                'signature': buy['signature'][:8] + "..." + buy['signature'][-8:]
+            })
         
-        print(f"Found {total_token_txs} token-related transactions with {unique_count} unique participants")
-        
-        # Analysis logic
-        if unique_count >= 15:
-            return {"status": "✅", "reason": f"Excellent diversity: {unique_count} unique buyers in {total_token_txs} token transactions", "details": transaction_details[:10]}
-        elif unique_count >= 8:
-            return {"status": "✅", "reason": f"Good diversity: {unique_count} unique buyers in {total_token_txs} token transactions", "details": transaction_details[:8]}
-        elif unique_count >= 4:
-            return {"status": "⚠️", "reason": f"Moderate diversity: {unique_count} unique buyers in {total_token_txs} token transactions", "details": transaction_details[:5]}
+        # New scoring logic
+        if total_buys < 5:
+            status = "❌"
+            reason = f"Low activity: only {total_buys} token purchases found"
+        elif (top1_count_share >= 0.7 or top2_count_share >= 0.7 or 
+              top1_amount_share >= 0.7 or top2_amount_share >= 0.7):
+            status = "❌"
+            dominant_type = "count" if max(top1_count_share, top2_count_share) >= 0.7 else "amount"
+            dominant_pct = max(top1_count_share, top2_count_share, top1_amount_share, top2_amount_share) * 100
+            reason = f"1-2 buyers dominate {dominant_pct:.0f}% by {dominant_type}"
+        elif (5 <= unique_buyers <= 10 and 
+              top1_count_share <= 0.3 and top2_count_share <= 0.6 and 
+              top1_amount_share <= 0.35):
+            status = "✅"
+            reason = f"Balanced: {unique_buyers} buyers, top buyer {top1_count_share*100:.0f}% of purchases"
         else:
-            return {"status": "❌", "reason": f"Poor diversity: Only {unique_count} unique buyers in {total_token_txs} token transactions", "details": transaction_details}
+            status = "⚠️"
+            reason = f"Moderate diversity: {unique_buyers} buyers, top buyer {top1_count_share*100:.0f}% of purchases"
+        
+        return {
+            "status": status,
+            "reason": reason,
+            "details": {
+                "buyers_summary": buyers_summary,
+                "recent_buys": recent_buys,
+                "stats": {
+                    "total_buys": total_buys,
+                    "unique_buyers": unique_buyers,
+                    "top1_count_share": top1_count_share * 100,
+                    "top1_amount_share": top1_amount_share * 100
+                }
+            }
+        }
 
     def analyze_buy_velocity(self, mint_address: str) -> Dict:
         """
@@ -593,13 +669,32 @@ class SolanaTokenAnalyzer:
             print(f"   └─ {analysis['reason']}")
             
             if analysis.get('details'):
-                for detail in analysis['details'][:3]:  # Show first 3 details
-                    if isinstance(detail, dict):
-                        # Handle both 'address' and 'account' keys for compatibility
-                        address_display = detail.get('address', detail.get('account', 'N/A'))
-                        print(f"      • Rank {detail.get('rank', 'N/A')}: {address_display} - {detail.get('percentage', 0):.1f}%")
-                    else:
-                        print(f"      • {detail}")
+                # Special handling for Buyer Uniqueness detailed format
+                if name == "Buyer Uniqueness" and isinstance(analysis['details'], dict):
+                    details = analysis['details']
+                    
+                    # Show grouped buyers (top repeat buyers)
+                    if 'buyers_summary' in details:
+                        print(f"      📊 Top Buyers by Frequency:")
+                        for buyer in details['buyers_summary'][:5]:  # Top 5 buyers
+                            print(f"         • {buyer['buyer']} — {buyer['count']} buys ({buyer['count_pct']:.0f}% of purchases), {buyer['total_amount_ui']:.1f} tokens ({buyer['amount_pct']:.0f}% of volume)")
+                    
+                    # Show recent buys with timestamps
+                    if 'recent_buys' in details:
+                        print(f"      ⏱️  Recent Purchases:")
+                        for buy in details['recent_buys'][:8]:  # Recent 8 buys
+                            print(f"         • {buy['timestamp']} — {buy['buyer']} — +{buy['amount_ui']:.1f} tokens")
+                
+                # Standard format for other analyses
+                else:
+                    detail_list = analysis['details'] if isinstance(analysis['details'], list) else [analysis['details']]
+                    for detail in detail_list[:3]:  # Show first 3 details
+                        if isinstance(detail, dict):
+                            # Handle both 'address' and 'account' keys for compatibility
+                            address_display = detail.get('address', detail.get('account', 'N/A'))
+                            print(f"      • Rank {detail.get('rank', 'N/A')}: {address_display} - {detail.get('percentage', 0):.1f}%")
+                        else:
+                            print(f"      • {detail}")
                         
         print("\n" + "=" * 60)
 
